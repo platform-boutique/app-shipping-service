@@ -47,6 +47,10 @@ resources:
 
 **Config / secrets:** none.
 
+**Logs:** set `OTEL_LOGS_EXPORTER=none` in the cluster. The node collector reads stdout, so the OTLP push would store every line twice; traces, metrics and profiles are still pushed ([ADR 3](adr/0003-logs-from-stdout.md)). Without it (unset or `otlp`) the logs are pushed as before.
+
+**Shutdown and `terminationGracePeriodSeconds`:** after SIGTERM the server drains for at most 5 s (`drainTimeout`) and the telemetry flush is cut off after 4 s, so the process ends within 9 s. The longest request this service can have in flight is a `GetQuote` or `ShipOrder` call: both compute from the request alone (no database, no outgoing call, no sleep), so they take microseconds and the 5 s drain covers them with a wide margin (checked 2026-12-22 against the handlers; the callers' own deadlines are 3 s for `GetQuote` and 5 s for `ShipOrder`). Grace period = `preStopSleepSeconds` + drain + flush + 2 s margin = 5 + 5 + 4 + 2 = **16 s** with the chart's default preStop; the chart's current 30 s is enough, do not set it below 16 s.
+
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`), profiles to Alloy `:4040`. Metrics carry `job="shipping-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 
 **Helm chart:** [`platform-demo-helm/shipping-service`](https://github.com/platform-boutique/platform-demo-helm/tree/main/shipping-service) (built on the shared `platform-common` library chart). It ships with HA defaults — 2 replicas,

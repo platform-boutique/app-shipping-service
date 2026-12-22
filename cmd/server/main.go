@@ -91,11 +91,16 @@ func serve(ctx context.Context, listener net.Listener, drain time.Duration) erro
 	// Serve returns nil after a graceful stop, so main returns and the deferred telemetry
 	// flush runs.
 	go func() {
+		defer obs.LogPanic(log)
 		<-ctx.Done()
 		log.Info("shutdown signal received, draining")
 		healthSrv.Shutdown()
 		stopped := make(chan struct{})
-		go func() { srv.GracefulStop(); close(stopped) }()
+		go func() {
+			defer obs.LogPanic(log)
+			srv.GracefulStop()
+			close(stopped)
+		}()
 		select {
 		case <-stopped:
 		case <-time.After(drain):

@@ -63,7 +63,8 @@ A recovery interceptor turns any handler panic into `INTERNAL` instead of crashi
 | `SERVICE_VERSION` | build info, else `dev` | `service.version`, the `version` log field and the `build_info` label. Fallbacks in order: ldflags `-X <module>/internal/obs.Version=...` (and `.Commit=`, `.BuildTime=`), the VCS revision Go embeds in the binary (12 characters, `-dirty` if modified), `dev` |
 | `DEPLOYMENT_ENVIRONMENT` | `local` | `deployment.environment` on every signal and the Pyroscope tag `environment` |
 | `HOSTNAME` | OS hostname | `service.instance.id` (the pod name in Kubernetes); falls back to `os.Hostname()` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (telemetry off) | OTLP/**gRPC** endpoint for **traces, metrics and logs**, e.g. `http://alloy:4317`. Telemetry is on only if this is a valid absolute http(s) URL; empty or malformed means off (one warning, never a crash). The legacy `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (telemetry off) | OTLP/**gRPC** endpoint for **traces, metrics and logs** (logs: see `OTEL_LOGS_EXPORTER`), e.g. `http://alloy:4317`. Telemetry is on only if this is a valid absolute http(s) URL; empty or malformed means off (one warning, never a crash). The legacy `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
+| `OTEL_LOGS_EXPORTER` | unset (`otlp`) | `none` (trimmed, any case): the logs are not pushed over OTLP, they are on stdout only; traces, metrics and profiles are not affected. In the cluster `none`, where a collector reads stdout. Unset or `otlp`: pushed; another value gives a warning and pushes |
 | `OTEL_SDK_DISABLED` | unset | `true` (trimmed, case-insensitive) forces everything off: OTLP export and profiling, even if an endpoint or `PYROSCOPE_ADDR` is set |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Documented knob; only gRPC is implemented, the value is not read |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | SDK default (`parentbased_always_on`) | Standard OpenTelemetry sampler variables, read by the SDK (tested for `always_on` and `always_off`) |
@@ -78,7 +79,7 @@ Notes:
 - The Pyroscope application name follows `service.name` (`OTEL_SERVICE_NAME`, default `shipping-service`).
 - Traces, metrics and logs share one OTLP/gRPC endpoint (Alloy); profiles go to Pyroscope. `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir. Metrics are also scraped from `:9090/metrics`.
 - `/metrics` on `METRICS_PORT` (default 9090) serves the Prometheus registry plus `build_info`; the same registry is bridged into OTLP, so metric names are the same on both paths. pprof used to be registered on this port unconditionally; it is now off unless `PPROF_ADDR` is set.
-- Logs: JSON on stdout in the shape described under Observability, mirrored over OTLP when telemetry is on. The handlers log with `log.WithContext(ctx)` so the line carries `trace_id`/`span_id`. The address of an order is never logged (only the validation message, the ISO country and the zone).
+- Logs: JSON on stdout in the shape described under Observability, mirrored over OTLP when telemetry is on, unless `OTEL_LOGS_EXPORTER=none`. The handlers log with `log.WithContext(ctx)` so the line carries `trace_id`/`span_id`. The address of an order is never logged (only the validation message, the ISO country and the zone).
 
 ## Container image
 
@@ -87,14 +88,14 @@ Multi-stage [`Dockerfile`](Dockerfile):
 | Stage | Base | What happens |
 |---|---|---|
 | builder | `golang:1.26-alpine` (pinned by tag and digest) | `go mod download`, then `CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w -X …/internal/obs.Version=… -X …/internal/obs.Commit=… -X …/internal/obs.BuildTime=…" ./cmd/server` (BuildKit sets the target) |
-| runtime | `alpine:3.24` (pinned by tag and digest) | single binary at `/app/shipping-service` |
+| runtime | `alpine:3.24` (pinned by tag and digest) | `apk upgrade --no-cache` (the pinned image has HIGH findings; remove once Alpine publishes a fixed image), then the single binary at `/app/shipping-service` |
 
 - **Entrypoint:** `/app/shipping-service`. `GOTRACEBACK=single`.
 - **User:** numeric `USER 10001:10001` (no `/etc/passwd` entry needed; the process writes nothing to disk, so a read-only root filesystem works).
 - **Build identity:** build args `SERVICE_VERSION` (default `dev`), `SERVICE_COMMIT` (default `unknown`) and `BUILD_TIME` (default empty) are linked into `internal/obs`; the first two also set the OCI labels `version`/`revision` (plus `source`, `licenses=Apache-2.0`) and the ENV of the same names. Checked on 2026-11-22 with `--build-arg SERVICE_VERSION=final-test --build-arg SERVICE_COMMIT=<sha> --build-arg BUILD_TIME=...`: the `starting` log line carries `version`, `commit` and `build_time`, `build_info{version="final-test",commit="<sha>"}` is on `:9090/metrics`.
 - **Architecture:** `linux/amd64` only (owner decision 2026-11-14); the Dockerfile itself takes the target from BuildKit, an arm64 build is **not run**.
 - **EXPOSE:** `50051`, `9090`. **`HEALTHCHECK`:** exec form `["/app/shipping-service", "healthcheck"]` (no shell, no `nc`/`wget`): the subcommand calls `grpc.health.v1.Health/Check` on `127.0.0.1:${PORT:-50051}` with a 3 s deadline and exits 0 only for `SERVING`. Run locally: `shipping-service healthcheck` (prints the status, exit code 0 or 1).
-- **Image size:** 37.5 MB (`docker images`, built 2026-11-22, `--platform linux/amd64`). `.dockerignore` keeps `.git`, docs, tests and CI files out of the build context.
+- **Image size:** 48.4 MB in `docker images`, 13.9 MB compressed content (built 2026-12-22 with `apk upgrade`; 37.5 MB before it, `--platform linux/amd64`). `.dockerignore` keeps `.git`, docs, tests and CI files out of the build context.
 
 ## Kubernetes deployment notes
 
@@ -159,16 +160,16 @@ and was verified in the earlier local phase on a 3-node kind cluster (since dele
 |---|---|---|
 | **Traces** | OpenTelemetry (`otelgrpc` handlers), OTLP/gRPC exporter (batch processor, queue bounded at 2048), W3C TraceContext + Baggage propagated to every downstream call. Sampler from `OTEL_TRACES_SAMPLER` (SDK default `parentbased_always_on`) | Alloy `:4317` -> Tempo |
 | **Metrics** | Prometheus default registry: `grpc_server_handled_total`, `grpc_server_handling_seconds_*`, `grpc_server_started_total`, `grpc_server_msg_*`, Go runtime/process. Served as Prometheus text on `:9090/metrics` (`METRICS_PORT`) and, because the same registry is bridged into OpenTelemetry, also pushed over OTLP every 15 s (metric names identical). Plus `build_info{service,version,commit} 1` | Alloy scrapes `:9090` -> Mimir |
-| **Logs** | `logrus`, one JSON object per line on stdout, plus an OTLP/gRPC hook (`otellogrus`) | stdout -> Alloy -> Loki; OTLP -> Alloy -> Loki |
+| **Logs** | `logrus`, one JSON object per line on stdout, plus an OTLP/gRPC hook (`otellogrus`) unless `OTEL_LOGS_EXPORTER=none`; library output (OpenTelemetry SDK errors, Go's standard `log`) goes through the same logger | stdout -> Alloy -> Loki; OTLP -> Alloy -> Loki |
 | **Profiles** | Pyroscope Go SDK (CPU, alloc/in-use objects and space, goroutines, mutex, block), only with `PYROSCOPE_ADDR`; tags `service_name`, `version`, `environment` | Pyroscope |
 
-**Telemetry contract** (the code is `internal/obs`, the same package in every Go service): telemetry is on only if `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid absolute http(s) URL; `OTEL_SDK_DISABLED=true` forces everything off (profiling too); profiling only with `PYROSCOPE_ADDR`. Start never waits for the collector (the exporters connect in the background) and on SIGTERM the flush is cut off after 4 s, so a blackholed collector cannot hold the process (unit-tested with a listener that never answers: start and shutdown both return within the bound).
+**Telemetry contract** (the code is `internal/obs`, the same package in every Go service): telemetry is on only if `OTEL_EXPORTER_OTLP_ENDPOINT` is a valid absolute http(s) URL; `OTEL_SDK_DISABLED=true` forces everything off (profiling too); `OTEL_LOGS_EXPORTER=none` stops only the log push; profiling only with `PYROSCOPE_ADDR`. Start never waits for the collector (the exporters connect in the background) and on SIGTERM the flush is cut off after 4 s, so a blackholed collector cannot hold the process (unit-tested with a listener that never answers: start and shutdown both return within the bound).
 
 **Resource attributes** on every signal: `service.name` (`OTEL_SERVICE_NAME`, default `shipping-service`), `service.version` (`SERVICE_VERSION`, else build info, else `dev`), `service.namespace=everly`, `deployment.environment` (`DEPLOYMENT_ENVIRONMENT`, default `local`), `service.instance.id` (hostname). `OTEL_RESOURCE_ATTRIBUTES` is applied last.
 
 **Log shape** (one shape for all services): `timestamp` (RFC 3339, UTC, milliseconds), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, `trace_id` and `span_id` (hex, only while a valid span is active, never empty or all zeros), `request_id` (when the caller sent one), `error` (string, on errors), plus the call's own fields (for example `order_id`). Level from `LOG_LEVEL`. `trace_id`/`span_id` come from the context of the log call: handlers and clients log with `log.WithContext(ctx)`, the formatter reads the span from it. Calls without a context (startup, background work) have no ids. No card data, tokens or e-mail addresses are logged.
 
-**Startup and version**: the first line is `message: "starting"` with `version`, `commit` and `environment`; `version`/`commit` come from `SERVICE_VERSION`, ldflags `-X <module>/internal/obs.Version=` / `.Commit=`, or the VCS data Go embeds (the Dockerfile links the build args `SERVICE_VERSION`, `SERVICE_COMMIT` and `BUILD_TIME` into `internal/obs` with `-ldflags -X`, and sets `SERVICE_VERSION`/`SERVICE_COMMIT` as ENV; a binary built without them falls back to the VCS data or `dev`/`unknown`). `build_time` is added to the `starting` line when `BUILD_TIME` was passed; the `build_info` metric carries `service`, `version` and `commit`. Panics are logged as one JSON line (`message: "panic"`, `error`) before the process dies; a startup error is one JSON error line, exit 1.
+**Startup and version**: the first line is `message: "starting"` with `version`, `commit` and `environment`; `version`/`commit` come from `SERVICE_VERSION`, ldflags `-X <module>/internal/obs.Version=` / `.Commit=`, or the VCS data Go embeds (the Dockerfile links the build args `SERVICE_VERSION`, `SERVICE_COMMIT` and `BUILD_TIME` into `internal/obs` with `-ldflags -X`, and sets `SERVICE_VERSION`/`SERVICE_COMMIT` as ENV; a binary built without them falls back to the VCS data or `dev`/`unknown`). `build_time` is added to the `starting` line when `BUILD_TIME` was passed; the `build_info` metric carries `service`, `version` and `commit`. An uncaught panic in `main` or in the service's own goroutines is one JSON line (`message: "panic"`, `error`, `stack`) and exit code 2, without the runtime's dump; a handler panic is answered `INTERNAL` and logged as `recovered from handler panic` with `panic` and `stack`; a startup error is one JSON error line, exit 1. While the collector is away the SDK's export errors are `message: "opentelemetry error"` warnings, one per kind and minute (`suppressed` counts the others).
 
 **pprof** is off. `PPROF_ADDR=127.0.0.1:6060` starts a separate listener; it is never on the metrics port.
 
@@ -224,6 +225,20 @@ Requirements: Go 1.26 (`GOTOOLCHAIN=auto` fetches the `go.mod` version; the host
 | Secret scan | `pre-commit run --all-files` (`.pre-commit-config.yaml`, gitleaks) or `gitleaks git --redact` | run with the gitleaks binary of the pre-commit cache (`gitleaks git --redact --no-banner`, full history): no leaks found on 2026-11-21 and again on 2026-11-22 (57 commits, before the final docs commit) |
 | Workflow lint | `actionlint` | run (actionlint 1.7.12), no findings |
 | Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed |
+
+Re-run on 2026-12-22 (branch `final/shipping-service`: log push switch, library logs as JSON, `apk upgrade`; `GOTOOLCHAIN=auto`, Go 1.26.11):
+
+| Command | Result |
+|---|---|
+| `go vet ./...` (also `-tags integration`), `go test -race -count=1 -cover ./...` | passed; coverage cmd/server 52.3%, internal/healthcheck 87.5%, internal/obs 87.1%, internal/shipping 100%; 74 tests and 48 sub-tests, 0 failed; `internal/obs` also run 20 times with `-race`: passed |
+| `golangci-lint run ./...` and `--build-tags integration` (v2.14.0) | 0 issues |
+| `gofmt -l .`, `go mod tidy -diff` | no findings |
+| `gosec -exclude-generated ./...` | 0 issues |
+| `govulncheck ./...` (run with Go 1.26.11) | **5 vulnerabilities in the Go standard library** (`net/http`, `mime/multipart`; fixed in Go 1.26.12) and in `golang.org/x/net` v0.62.0 (fixed in v0.64.0), published after the 2026-11-22 run; the same on `main`, not changed here (no dependency upgrade in this change) |
+| `docker build --platform linux/amd64`, Trivy 0.76.1 (HIGH, CRITICAL, local database, no update) | `main`: 7 HIGH in Alpine packages (busybox, openssl); this branch: 0 findings |
+| `mkdocs build --strict`, the link check `tools/check-md-links.py` | both passed |
+| `gitleaks git --redact` (full history) | no leaks found |
+| Image with a scratch Alloy and Loki (OTLP to Alloy, Alloy to Loki), same image twice, traffic through grpcurl, then a LogQL count of the service's records | `OTEL_LOGS_EXPORTER=none`: 0 records in Loki; unset: 18 records for 19 console lines; traces and metrics of both reached Alloy; with `none` every console line is JSON |
 
 ## Project structure
 

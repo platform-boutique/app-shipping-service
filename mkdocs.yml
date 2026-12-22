@@ -18,6 +18,7 @@ nav:
   - Decisions:
       - "1. Deterministic tracking id": adr/0001-deterministic-tracking-id.md
       - "2. Legacy proto package hipstershop": adr/0002-legacy-proto-package-hipstershop.md
+      - "3. Logs from stdout": adr/0003-logs-from-stdout.md
 theme:
   name: material
   features:
