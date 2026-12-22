@@ -25,7 +25,7 @@ Stateless: scale freely. The tracking id is derived from the order content, so e
 | Invalid address or unknown country in `ShipOrder` | `INVALID_ARGUMENT` with a message that lists every problem |
 | Unknown country in `GetQuote` | `INVALID_ARGUMENT`, so checkout fails before the charge |
 | Handler panic | turned into `INTERNAL` by a recovery interceptor, the process keeps running |
-| Collector unreachable | telemetry export fails in the background; start-up does not wait for it |
+| Collector unreachable | telemetry export fails in the background, `opentelemetry error` warnings (one per kind and minute); start-up does not wait for it |
 
 ## Runbook
 
